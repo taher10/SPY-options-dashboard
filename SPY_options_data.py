@@ -1,3 +1,16 @@
+"""
+SPY ATM Options Dashboard
+--------------------------
+Streamlit app that fetches the SPY option chain for a user-selected expiry,
+identifies the at-the-money (ATM) call and put contracts, and displays:
+  - Current ATM contract details (symbol, strike, bid/ask, mid price)
+  - Historical close price for each contract (where Yahoo Finance provides it)
+  - SPY daily % return bar chart for broader context
+
+Data source: Yahoo Finance via yfinance. Not investment advice.
+Run with: streamlit run SPY_options_data.py
+"""
+
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -13,63 +26,149 @@ st.title("🛠️ SPY ATM Options – Last 1 Month")
 # Helpers
 # -----------------------------
 @st.cache_data(ttl=1800)
-def get_spy_spot_and_exps():
+def get_spy_spot_and_exps() -> tuple[float, list[str]]:
+    """Fetch the latest SPY spot price and all available option expiry dates.
+
+    Returns:
+        spot: Latest closing price of SPY.
+        exps: List of expiry date strings in 'YYYY-MM-DD' format.
+    """
     t = yf.Ticker("SPY")
     spot = t.history(period="1d").Close.iloc[-1]
-    exps = t.options or []  # list of 'YYYY-MM-DD' strings
+    exps = t.options or []
     return float(spot), exps
 
 def build_occ_symbol(underlying: str, expiry_ymd: str, right: str, strike: float) -> str:
-    """
-    OCC Option Symbol: Underlying(<=6) + YYMMDD + C/P + strike(8 digits, 3 implied decimals)
-    E.g., SPY 2025-10-17 450C -> SPY251017C00450000
+    """Build a standardised OCC option ticker symbol.
+
+    Format: <Underlying(<=6)><YYMMDD><C|P><strike padded to 8 digits, 3 implied decimals>
+    Example: SPY 2025-10-17 Call @ 450 -> SPY251017C00450000
+
+    Args:
+        underlying: Ticker root, e.g. 'SPY'.
+        expiry_ymd: Expiry date string in 'YYYY-MM-DD' format.
+        right: 'C' for call or 'P' for put (case-insensitive).
+        strike: Strike price as a float, e.g. 450.0.
+
+    Returns:
+        OCC-formatted option symbol string.
     """
     dt = dtparse(expiry_ymd)
     yymmdd = dt.strftime("%y%m%d")
-    # strike with 3 decimals, zero-padded to 8 digits (e.g., 450.00 -> 00450000)
     strike_milli = int(round(strike * 1000))
     strike_field = f"{strike_milli:08d}"
     root = underlying.upper()
-    right_char = right.upper()[0]  # 'C' or 'P'
+    right_char = right.upper()[0]
     return f"{root}{yymmdd}{right_char}{strike_field}"
 
 @st.cache_data(ttl=300)
 def get_option_chain(expiry_ymd: str) -> pd.DataFrame:
+    """Fetch the full SPY option chain for a given expiry date.
+
+    Combines calls and puts into a single DataFrame with a 'type' column
+    ('call' or 'put') and an 'expiry' column for reference. Cached for
+    5 minutes to reduce redundant API calls.
+
+    Args:
+        expiry_ymd: Expiry date string in 'YYYY-MM-DD' format.
+
+    Returns:
+        Combined calls + puts DataFrame.
+    """
     t = yf.Ticker("SPY")
     oc = t.option_chain(expiry_ymd)
-    # add expiry for reference & type column
     calls = oc.calls.copy()
     puts  = oc.puts.copy()
     calls["type"] = "call"
     puts["type"]  = "put"
     calls["expiry"] = expiry_ymd
     puts["expiry"]  = expiry_ymd
-    df = pd.concat([calls, puts], ignore_index=True)
-    return df
+    return pd.concat([calls, puts], ignore_index=True)
 
 @st.cache_data(ttl=1800)
-def get_option_history(option_symbol: str, period: str="1mo", interval: str="1d") -> pd.DataFrame:
+def get_option_history(option_symbol: str, period: str = "1mo", interval: str = "1d") -> pd.DataFrame:
+    """Fetch OHLCV history for a specific option contract by its OCC symbol.
+
+    Note: Yahoo Finance does not always provide historical data for options,
+    especially for near-term or illiquid contracts. An empty DataFrame is
+    returned in those cases.
+
+    Args:
+        option_symbol: OCC-formatted option ticker, e.g. 'SPY260320C00570000'.
+        period: Lookback period string accepted by yfinance, e.g. '1mo', '3mo'.
+        interval: Bar interval string, e.g. '1d', '1wk'.
+
+    Returns:
+        DataFrame with columns [date, Open, High, Low, Close, Volume, symbol],
+        or an empty DataFrame if no data is available.
+    """
     t = yf.Ticker(option_symbol)
     hist = t.history(period=period, interval=interval)
     if not hist.empty:
-        hist = hist.reset_index().rename(columns={"Date":"date"})
+        hist = hist.reset_index().rename(columns={"Date": "date"})
         hist["symbol"] = option_symbol
     return hist
 
 def pick_atm(df_chain: pd.DataFrame, spot: float, right: str) -> pd.Series | None:
+    """Identify the at-the-money (ATM) contract for a given option type.
+
+    Selection priority:
+      1. Contracts with valid bid AND ask (live market quotes).
+      2. Contracts with a non-zero lastPrice (stale but usable after hours).
+      3. Any contract — nearest strike to spot regardless of quote quality.
+
+    Args:
+        df_chain: Combined option chain DataFrame from get_option_chain().
+        spot: Current SPY spot price.
+        right: 'call' or 'put'.
+
+    Returns:
+        A single-row pd.Series for the ATM contract, or None if the chain
+        contains no rows for the requested right.
+    """
     sub = df_chain[df_chain["type"] == right].copy()
     if sub.empty:
         return None
     sub["mid"] = (sub["bid"].fillna(0) + sub["ask"].fillna(0)) / 2
-    # Prefer contracts with valid bid & ask; fall back to lastPrice; then take nearest strike
     valid = sub[(sub["bid"] > 0) & (sub["ask"] > 0)]
     if valid.empty:
         valid = sub[sub["lastPrice"].fillna(0) > 0]
     if valid.empty:
         valid = sub
-    # ATM = strike closest to spot
     row = valid.iloc[(valid["strike"] - spot).abs().argsort()[:1]]
     return row.iloc[0]
+
+
+def mid_or_last(row: pd.Series) -> float:
+    """Return the mid-price of an option if valid bid/ask exist, else lastPrice.
+
+    Args:
+        row: A single option row from the option chain DataFrame.
+
+    Returns:
+        Mid-price (bid+ask)/2 when both are positive, otherwise lastPrice.
+    """
+    mid = (row["bid"] + row["ask"]) / 2 if row["bid"] > 0 and row["ask"] > 0 else 0
+    return mid if mid > 0 else row.get("lastPrice", 0)
+
+
+@st.cache_data(ttl=1800)
+def get_spy_hist(period: str = "3mo", interval: str = "1d") -> pd.DataFrame:
+    """Fetch SPY OHLCV history for use in the returns chart.
+
+    Args:
+        period: Lookback period string, e.g. '1mo', '3mo'.
+        interval: Bar interval string, e.g. '1d', '1wk'.
+
+    Returns:
+        DataFrame with a 'date' column and standard OHLCV columns.
+    """
+    return (
+        yf.Ticker("SPY")
+        .history(period=period, interval=interval)
+        .reset_index()
+        .rename(columns={"Date": "date"})
+    )
 
 # -----------------------------
 # UI Controls
@@ -130,10 +229,6 @@ put_hist  = get_option_history(put_symbol,  period=period, interval=interval)
 col0, col1, col2 = st.columns([1.2, 1, 1])
 with col0:
     st.subheader("Selected ATM Contracts")
-    def mid_or_last(row):
-        mid = (row["bid"] + row["ask"]) / 2 if row["bid"] > 0 and row["ask"] > 0 else 0
-        return mid if mid > 0 else row.get("lastPrice", 0)
-
     info = pd.DataFrame([
         {"contract": "CALL", "expiry": expiry, "strike": atm_call["strike"], "symbol": call_symbol, "mid_now": mid_or_last(atm_call)},
         {"contract": "PUT",  "expiry": expiry, "strike": atm_put["strike"],  "symbol": put_symbol,  "mid_now": mid_or_last(atm_put)},
@@ -165,13 +260,8 @@ if not put_hist.empty:
 else:
     st.warning("No historical data for the ATM Put contract (Yahoo limitation).")
 
-# Percent returns chart (Remove $ returns as requested)
+# Percent returns chart
 st.subheader("Daily % Returns (Underlying SPY)")
-
-@st.cache_data(ttl=1800)
-def get_spy_hist(period: str = "3mo", interval: str = "1d"):
-    df = yf.Ticker("SPY").history(period=period, interval=interval).reset_index().rename(columns={"Date":"date"})
-    return df
 
 spy_hist = get_spy_hist("3mo", "1d")
 if not spy_hist.empty:

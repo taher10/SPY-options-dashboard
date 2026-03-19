@@ -1,3 +1,14 @@
+"""
+SPY Daily Returns Dashboard
+----------------------------
+Streamlit app that displays SPY ETF closing price and daily returns
+(in both dollar and percentage terms) for a user-selected time period
+and bar interval.
+
+Data source: Yahoo Finance via yfinance. Not investment advice.
+Run with: streamlit run Streamlit_test.py
+"""
+
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -12,6 +23,18 @@ interval = st.sidebar.selectbox("Interval", ["1d", "1wk", "1mo"], index=0)
 
 @st.cache_data(ttl=3600)
 def get_spy_data(period: str, interval: str) -> pd.DataFrame:
+    """Fetch SPY OHLCV history from Yahoo Finance.
+
+    Results are cached for 1 hour to avoid redundant API calls when the
+    user interacts with other controls.
+
+    Args:
+        period: Lookback period string accepted by yfinance, e.g. '1mo', '1y'.
+        interval: Bar interval string, e.g. '1d', '1wk', '1mo'.
+
+    Returns:
+        DataFrame with a 'date' column and standard OHLCV columns.
+    """
     df = yf.Ticker("SPY").history(period=period, interval=interval)
     df = df.reset_index().rename(columns={"Date": "date"})
     return df
